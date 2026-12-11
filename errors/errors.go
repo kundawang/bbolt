@@ -93,4 +93,14 @@ var (
 	// its own subtree, i.e. the target bucket is the sub-bucket itself or one
 	// of its descendants.
 	ErrCyclicBucketMove = errors.New("the target bucket is the same as or a descendant of the bucket being moved")
+
+	// ErrMigrationCanceled is returned when a resumable nested-tree migration
+	// is stopped through its context at a durable batch boundary. The source
+	// tree remains complete and the persistent checkpoint plus the staged
+	// copy can be used to resume the migration.
+	ErrMigrationCanceled = errors.New("nested bucket migration canceled")
+
+	// ErrMigrationCheckpoint is returned when a persistent migration
+	// checkpoint cannot be decoded or does not match the requested migration.
+	ErrMigrationCheckpoint = errors.New("nested bucket migration checkpoint is invalid")
 )

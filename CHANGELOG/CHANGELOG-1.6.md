@@ -14,5 +14,11 @@
   transaction instead (e.g. `db.View`), and don't run writable transactions at the
   same time.
 - [Refactor `Check` to ensure it traverses all pages in a single pass](https://github.com/etcd-io/bbolt/pull/1354)
+- Add `DB.MigrateNestedTree` / `Migration` for atomic, restartable nested-bucket
+  rename and move: a bounded-batch streaming copy into a hidden staging bucket
+  with a persistent per-batch traversal checkpoint, context cancellation and
+  `Abort`, crash-safe resume, recursive equality verification, and a single
+  atomic cutover that publishes the new tree and removes the old one. Add
+  `errors.ErrMigrationCanceled` and `errors.ErrMigrationCheckpoint`.
 
 <hr>

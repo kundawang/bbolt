@@ -58,6 +58,7 @@ New minor versions may add additional features to the API.
       - [Range scans](#range-scans)
       - [ForEach()](#foreach)
     - [Nested buckets](#nested-buckets)
+    - [Migrating and renaming nested buckets](#migrating-and-renaming-nested-buckets)
     - [Database backups](#database-backups)
     - [Statistics](#statistics)
     - [Read-Only Mode](#read-only-mode)
@@ -599,6 +600,72 @@ func createUser(accountID int, u *User) error {
 
 
 
+### Migrating and renaming nested buckets
+
+A nested bucket tree can be renamed or moved to another parent with
+`DB.MigrateNestedTree`. Unlike a one-shot recursive copy, the migration is
+streamed in bounded batches and persists a checkpoint after every batch, so it
+is atomic at the published namespace and restartable:
+
+- The source tree is copied into a hidden staging bucket while the original
+  tree stays readable and untouched.
+- Each batch and its depth-first traversal checkpoint commit in the same
+  transaction. Memory use stays proportional to `BatchSize`, not to the tree
+  size.
+- When the copy is complete and verified, the cutover is a single atomic
+  transaction: the staging reference is published under the destination name,
+  the old source tree is deleted and its pages freed, and the checkpoint is
+  removed.
+- Cancelling through the context returns an error wrapping
+  `errors.ErrMigrationCanceled` and leaves the complete old tree plus a durable
+  checkpoint and staging copy. Calling `Run` (or `MigrateNestedTree`) again
+  with the same request resumes from that checkpoint, including after a
+  process crash. `Migration.Abort` discards the staging copy and checkpoint.
+
+```go
+req := bolt.MigrationRequest{
+    SrcPath: [][]byte{[]byte("tenants"), []byte("acme")},
+    SrcName: []byte("profile"),
+    DstPath: [][]byte{[]byte("tenants"), []byte("acme")},
+    DstName: []byte("profile-v2"), // different name + same parent = rename
+}
+
+m, err := db.NewMigration(req, &bolt.MigrationOptions{
+    BatchSize: 4096,
+    Progress: func(p bolt.MigrationProgress) {
+        log.Printf("migration %s: %d entries copied (phase %s)", p.ID, p.EntriesCopied, p.Phase)
+    },
+})
+if err != nil {
+    return err
+}
+result, err := m.Run(ctx) // pass a cancelable context for cooperative cancellation
+if err != nil {
+    if errors.Is(err, errors.ErrMigrationCanceled) {
+        // The old tree is intact; call m.Run again (or re-invoke
+        // db.MigrateNestedTree with the same request) to resume.
+    }
+    return err
+}
+log.Printf("migrated %d entries and %d nested buckets in %s",
+    result.EntriesCopied, result.BucketsCopied, result.Duration)
+```
+
+The same request with equal `SrcPath`/`DstPath` and equal names is rejected
+with `errors.ErrSameBuckets`; a destination inside the source subtree is
+rejected with `errors.ErrCyclicBucketMove`; an existing destination key yields
+`errors.ErrBucketExists` or `errors.ErrIncompatibleValue`, matching
+`Tx.MoveBucket`. The migration is intended for a source subtree that is not
+being concurrently mutated while the copy runs; the final cutover itself is
+atomic. For a single-transaction move that only relocates a bucket root page
+without copying data, use `Tx.MoveBucket` / `Bucket.MoveBucket`.
+
+The repository includes a fixed 90,000-entry dense-tree acceptance gate
+(three runs, median time and extra peak heap thresholds):
+
+```sh
+BBOLT_MIG_GATE=1 go test -run TestMigrationGate90K -count=1 -v .
+```
 
 ### Database backups
 
