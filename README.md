@@ -417,6 +417,62 @@ type User struct {
 }
 ```
 
+### Keeping sequence numbers and records consistent
+`NextSequence()` increments the bucket sequence inside the current transaction and
+the increment commits or rolls back together with every other change in that
+transaction. The gap described by an audit ("number consumed but no record") only
+appears when allocation and record publication are split across two transactions,
+for example committing `NextSequence()` in one update and writing the business
+record in a later update that fails.
+
+`SequenceLedger` binds the two steps in a single transaction. `Append` reads the
+next sequence, runs the caller's business step, and stores the payload under the
+8-byte big-endian sequence key before the transaction commits:
+
+```go
+ledger, err := bolt.NewSequenceLedger(db, []byte("audit"))
+if err != nil {
+    return err
+}
+
+// The build callback runs inside the same update transaction after the next
+// sequence has been read. Returning an error rolls the sequence increment and
+// the record write back together, so a retry allocates the same number again.
+seq, err := ledger.Append(func(seq uint64) ([]byte, error) {
+    record, err := buildAuditRecord(seq) // may deliberately fail
+    if err != nil {
+        return nil, err
+    }
+    return record, nil
+})
+```
+
+`AppendValue` is the convenience form for an already built payload. `Sequence`,
+`Get` and `Snapshot` provide stable reads; `Snapshot` returns the persisted
+sequence together with every `(seq, value)` record in ascending order from one
+read-only transaction. The bucket is owned exclusively by the ledger and only
+contains `SequenceKey` keys. The low-level `Bucket.Sequence`,
+`Bucket.NextSequence` and `Bucket.SetSequence` APIs are unchanged and remain the
+direct entry points for callers that manage the transaction boundary themselves.
+
+The fixed acceptance sample for this contract is
+`TestSequenceConsistencyFixedSample` in `sequence_fixed_sample_test.go`. It runs
+six isolated rounds (fresh database file per round) covering successful
+increments, direct `Sequence`/`NextSequence` compatibility and rollback, repeated
+failure-and-retry, parallel allocation from both the ledger and the raw entry
+point, close/reopen plus a read-only reopen, and repeated-read stability. Each
+round reconciles every visible record and sequence against an independent
+in-process ledger and logs a `ROUND_STATUS=COMPLETE` line; the whole test ends
+with `FIXED_SAMPLE_STATUS=COMPLETE` (a mismatch instead logs
+`FIXED_SAMPLE_STATUS=FAILED round=NN STEP=...` and fails the test).
+
+```sh
+go test -run '^TestSequenceConsistencyFixedSample$' -count=1 -v .
+# Repeat the whole sample as independent processes and report a verdict:
+scripts/sequence_fixed_sample.sh 20
+RACE=1 scripts/sequence_fixed_sample.sh 3
+```
+
 ### Iterating over keys
 
 Bolt stores its keys in byte-sorted order within a bucket. This makes sequential
