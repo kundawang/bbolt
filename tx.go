@@ -282,6 +282,28 @@ func (tx *Tx) rollback() {
 		return
 	}
 	if tx.writable {
+		// A Commit can fail after its meta page has already reached the file
+		// (for example the meta write succeeded but the following fdatasync
+		// failed, or the writeAt hook returned an error after writing). In
+		// that case tx.meta is the meta currently referenced by the meta
+		// slots, and the pages this transaction freed are recorded as pending
+		// in the freelist exactly as they are after a successful Commit.
+		//
+		// Those pages may still be reachable by long-lived read transactions
+		// (snapshots) that started before the Commit. Rolling the pending
+		// bookkeeping back and reloading the freelist from the meta's
+		// freelist page would publish the freed-but-still-reachable pages as
+		// allocatable; a later write could then overwrite them while the old
+		// cursors are still traversing the snapshot, mixing newer transaction
+		// content into the snapshot. Keep the pending state untouched and only
+		// release the transaction and its writer lock. The pages are released
+		// exactly once later, through db.freePages, once no open snapshot can
+		// reference them.
+		if tx.db.data != nil && tx.db.meta().txid == tx.meta.txid {
+			tx.close()
+			return
+		}
+
 		tx.db.freelist.rollback(tx.meta.txid)
 		// When mmap fails, the `data`, `dataref` and `datasz` may be reset to
 		// zero values, and there is no way to reload free page IDs in this case.
