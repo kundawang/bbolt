@@ -32,6 +32,12 @@ var (
 	// Deprecated: Use the error variables defined in the bbolt/errors package.
 	ErrChecksum = errors.ErrChecksum
 
+	// ErrInvalidFileSize is returned when the database file is shorter than the
+	// validated meta page requires (a truncated/bad tail).
+	//
+	// Deprecated: Use the error variables defined in the bbolt/errors package.
+	ErrInvalidFileSize = errors.ErrInvalidFileSize
+
 	// ErrTimeout is returned when a database cannot obtain an exclusive lock
 	// on the data file after the timeout passed to Open().
 	//

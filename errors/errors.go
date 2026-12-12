@@ -24,6 +24,12 @@ var (
 	// ErrChecksum is returned when a checksum mismatch occurs on either of the two meta pages.
 	ErrChecksum = errors.New("checksum error")
 
+	// ErrInvalidFileSize is returned when the database file is shorter than what
+	// the validated meta page requires. This happens when the file tail is lost
+	// (e.g. truncated after a crash). The error carries the deterministic cut
+	// position so callers can distinguish a bad tail from a healthy database.
+	ErrInvalidFileSize = errors.New("invalid database file size")
+
 	// ErrTimeout is returned when a database cannot obtain an exclusive lock
 	// on the data file after the timeout passed to Open().
 	ErrTimeout = errors.New("timeout")

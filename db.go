@@ -549,6 +549,32 @@ func (db *DB) mmap(minsz int) (err error) {
 		return err0
 	}
 
+	// Validate that the on-disk file is large enough to hold every page the
+	// surviving meta page references. A crash can leave the file truncated
+	// while an older meta page is still intact; without this check the missing
+	// tail would be read through the mmap as zero pages and fail later with a
+	// non-deterministic SIGBUS or inconsistent data. Failing here publishes a
+	// deterministic bad-tail error with the exact cut position instead.
+	if err = db.validateFileSize(fileSize); err != nil {
+		lg.Errorf("database file size validation failed: %v", err)
+		return err
+	}
+
+	return nil
+}
+
+// validateFileSize verifies that the physical file contains every page up to
+// the high water mark of the active meta page. It returns a wrapped
+// berrors.ErrInvalidFileSize carrying the exact byte position of the bad tail
+// when the file is truncated. The check only touches in-memory meta fields;
+// it never dereferences data pages, which may themselves live past EOF.
+func (db *DB) validateFileSize(fileSize int) error {
+	meta := db.meta()
+	requiredSize := int(meta.Pgid()) * db.pageSize
+	if fileSize < requiredSize {
+		return fmt.Errorf("%w: file is %d bytes but the active meta (txid %d) requires %d bytes (high water mark page %d); bad tail starts at byte offset %d",
+			berrors.ErrInvalidFileSize, fileSize, meta.Txid(), requiredSize, meta.Pgid(), fileSize)
+	}
 	return nil
 }
 
