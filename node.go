@@ -158,6 +158,17 @@ func (n *node) del(key []byte) {
 	n.unbalanced = true
 }
 
+// delAt removes the inode at the given index without searching by key.
+// Cursor deletion uses it so that buckets containing multiple inodes with
+// the same key remove the exact entry the cursor is positioned on, instead
+// of always removing the first inode matching the key.
+func (n *node) delAt(index int) {
+	n.inodes = append(n.inodes[:index], n.inodes[index+1:]...)
+
+	// Mark the node as needing rebalancing.
+	n.unbalanced = true
+}
+
 // read initializes the node from a page.
 func (n *node) read(p *common.Page) {
 	n.pgid = p.Id()

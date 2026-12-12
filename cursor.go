@@ -16,12 +16,21 @@ import (
 //
 // Keys and values returned from the cursor are only valid for the life of the transaction.
 //
-// Changing data while traversing with a cursor may cause it to be invalidated
-// and return unexpected keys and/or values. You must reposition your cursor
-// after mutating data.
+// A cursor keeps a stable position across structural changes made through the
+// same write transaction: deleting the current entry leaves the cursor at the
+// deletion slot, so the next forward move returns the entry that shifted into
+// the slot (and the next backward move returns the preceding entry). Entries are
+// never skipped or returned twice because of a deletion. Repositioning the
+// cursor with First, Last or Seek resets the position to a deterministic key.
 type Cursor struct {
 	bucket *Bucket
 	stack  []elemRef
+
+	// deletePending is set by Delete and consumed by the first Next or Prev
+	// call. While set, the leaf index still denotes the deletion slot in the
+	// updated node; the consuming move resolves the adjacent surviving entry
+	// without performing the usual extra index step.
+	deletePending bool
 }
 
 // Bucket returns the bucket that this cursor was created from.
@@ -34,6 +43,7 @@ func (c *Cursor) Bucket() *Bucket {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) First() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
+	c.deletePending = false
 	k, v, flags := c.first()
 	if (flags & uint32(common.BucketLeafFlag)) != 0 {
 		return k, nil
@@ -65,6 +75,7 @@ func (c *Cursor) first() (key []byte, value []byte, flags uint32) {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) Last() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
+	c.deletePending = false
 	c.stack = c.stack[:0]
 	p, n := c.bucket.pageNode(c.bucket.RootPage())
 	ref := elemRef{page: p, node: n}
@@ -92,25 +103,46 @@ func (c *Cursor) Last() (key []byte, value []byte) {
 // Next moves the cursor to the next item in the bucket and returns its key and value.
 // If the cursor is at the end of the bucket then a nil key and value are returned.
 // The returned key and value are only valid for the life of the transaction.
+//
+// When called immediately after Delete, Next returns the entry that shifted
+// into the deleted entry's slot (the former successor), so no surviving entry
+// is skipped.
 func (c *Cursor) Next() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
-	k, v, flags := c.next()
-	if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil
+	var flags uint32
+	if c.deletePending {
+		c.deletePending = false
+		key, value, flags = c.nextAfterDelete()
+	} else {
+		key, value, flags = c.next()
 	}
-	return k, v
+	if (flags & uint32(common.BucketLeafFlag)) != 0 {
+		return key, nil
+	}
+	return key, value
 }
 
 // Prev moves the cursor to the previous item in the bucket and returns its key and value.
 // If the cursor is at the beginning of the bucket then a nil key and value are returned.
 // The returned key and value are only valid for the life of the transaction.
+//
+// When called immediately after Delete, Prev returns the entry preceding the
+// deleted slot (the former predecessor); deleting the first entry keeps the
+// cursor anchored at the new first entry and returns nil, matching the usual
+// beginning-of-bucket behavior.
 func (c *Cursor) Prev() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
-	k, v, flags := c.prev()
-	if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil
+	var flags uint32
+	if c.deletePending {
+		c.deletePending = false
+		key, value, flags = c.prevAfterDelete()
+	} else {
+		key, value, flags = c.prev()
 	}
-	return k, v
+	if (flags & uint32(common.BucketLeafFlag)) != 0 {
+		return key, nil
+	}
+	return key, value
 }
 
 // Seek moves the cursor to a given key using a b-tree search and returns it.
@@ -119,6 +151,7 @@ func (c *Cursor) Prev() (key []byte, value []byte) {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) Seek(seek []byte) (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
+	c.deletePending = false
 
 	k, v, flags := c.seek(seek)
 
@@ -137,6 +170,11 @@ func (c *Cursor) Seek(seek []byte) (key []byte, value []byte) {
 
 // Delete removes the current key/value under the cursor from the bucket.
 // Delete fails if current key/value is a bucket or if the transaction is not writable.
+//
+// After a successful deletion the cursor is positioned at the deletion slot in
+// the updated ordered sequence. The next Next returns the entry that shifted
+// into the slot and the next Prev returns the preceding entry, so interleaving
+// deletes with forward/backward movement never skips or repeats an entry.
 func (c *Cursor) Delete() error {
 	if c.bucket.tx.db == nil {
 		return errors.ErrTxClosed
@@ -149,9 +187,100 @@ func (c *Cursor) Delete() error {
 	if (flags & common.BucketLeafFlag) != 0 {
 		return errors.ErrIncompatibleValue
 	}
-	c.node().del(key)
 
+	c.deleteCurrent(key)
 	return nil
+}
+
+// deleteCurrent removes the exact entry the cursor is positioned on and arms
+// the delete-slot resolution used by the next movement. currentKey is the key
+// returned by keyValue immediately before deletion.
+func (c *Cursor) deleteCurrent(currentKey []byte) {
+	// A cursor may still reference immutable pages from the committed image
+	// while the write transaction keeps mutations in materialized nodes.
+	// Switch the whole stack to the live nodes first; otherwise the page would
+	// keep exposing the deleted entry and movement would repeat it.
+	c.upgradeStackToNodes()
+
+	ref := &c.stack[len(c.stack)-1]
+	common.Assert(ref.node != nil && ref.node.isLeaf, "cursor top is not a leaf node")
+	leaf := ref.node
+
+	switch {
+	case ref.index >= 0 && ref.index < len(leaf.inodes) && bytes.Equal(leaf.inodes[ref.index].Key(), currentKey):
+		// Index-based removal is required for buckets that contain multiple
+		// inodes with the same key: node.del(key) would always remove the
+		// first matching key instead of the entry the cursor points at. The
+		// key check confirms the indexed entry is still the one displayed.
+		leaf.delAt(ref.index)
+	case currentKey != nil:
+		// The stack came from an immutable page whose cached node was already
+		// mutated through another handle: the preserved index may no longer
+		// address the displayed entry. Reconcile by key against the live node,
+		// which preserves the historical deletion behavior for unique keys.
+		leaf.del(currentKey)
+	default:
+		// The position is not addressable and there is no key to reconcile on;
+		// never delete by a guessed entry or publish a stale element.
+	}
+
+	// Leave the leaf index at the deletion slot. The removed entry's successor
+	// shifted into this index (or the index now equals the node count when the
+	// last entry was removed). nextAfterDelete/prevAfterDelete turn the next
+	// movement into the adjacent surviving entry without an extra index step.
+	c.deletePending = true
+}
+
+// upgradeStackToNodes replaces every page-backed elemRef on the stack with the
+// corresponding materialized node from the bucket's node cache. Node-backed
+// refs are kept as-is. Stack indices are preserved.
+func (c *Cursor) upgradeStackToNodes() {
+	upgraded := make([]elemRef, len(c.stack))
+	var parent *node
+	for i, ref := range c.stack {
+		var n *node
+		switch {
+		case ref.node != nil:
+			n = ref.node
+		case i == 0:
+			// Root (or the inline bucket's fake page at pgid 0).
+			n = c.bucket.node(ref.page.Id(), nil)
+		default:
+			// Resolve the child page through the already upgraded parent.
+			parentIndex := upgraded[i-1].index
+			pgid := parent.inodes[parentIndex].Pgid()
+			n = c.bucket.node(pgid, parent)
+		}
+		upgraded[i] = elemRef{node: n, index: ref.index}
+		parent = n
+	}
+	c.stack = upgraded
+}
+
+// nextAfterDelete resolves the first forward move immediately after Delete.
+// When a successor remains in the same leaf it now occupies the deletion slot
+// at the current index and is returned directly. Otherwise the regular stack
+// walk advances to the next leaf/page, including empty-page recovery.
+func (c *Cursor) nextAfterDelete() (key []byte, value []byte, flags uint32) {
+	ref := &c.stack[len(c.stack)-1]
+	if ref.node != nil && ref.isLeaf() && ref.index < ref.count() {
+		return c.keyValue()
+	}
+	return c.next()
+}
+
+// prevAfterDelete resolves the first backward move immediately after Delete.
+// When the deleted entry was not the first in its leaf, the predecessor now
+// sits at index deletedIndex-1 and is returned directly. Deleting the first
+// entry (or an otherwise unresolved slot) falls back to the regular backward
+// walk, which crosses to the previous leaf or applies the start boundary.
+func (c *Cursor) prevAfterDelete() (key []byte, value []byte, flags uint32) {
+	ref := &c.stack[len(c.stack)-1]
+	if ref.node != nil && ref.isLeaf() && ref.index > 0 {
+		ref.index--
+		return c.keyValue()
+	}
+	return c.prev()
 }
 
 // seek moves the cursor to a given key and returns it.
@@ -368,6 +497,9 @@ func (c *Cursor) nsearch(key []byte) {
 
 // keyValue returns the key and value of the current leaf element.
 func (c *Cursor) keyValue() ([]byte, []byte, uint32) {
+	if len(c.stack) == 0 {
+		return nil, nil, 0
+	}
 	ref := &c.stack[len(c.stack)-1]
 
 	// If the cursor is pointing to the end of page/node then return nil.

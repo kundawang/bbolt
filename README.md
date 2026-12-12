@@ -461,10 +461,28 @@ When you have iterated to the end of the cursor, then `Next()` will return a
 have iterated to the beginning of the cursor, then `Prev()` will return a `nil`
 key and the cursor still points to the first element if present.
 
-If you remove key/value pairs during iteration, the cursor may automatically
-move to the next position if present in current node each time removing a key.
-When you call `c.Next()` after removing a key, it may skip one key/value pair.
-Refer to [pull/611](https://github.com/etcd-io/bbolt/pull/611) to get more detailed info.
+Removing the current key/value pair with `c.Delete()` keeps the cursor at the
+deletion slot in the updated ordered sequence. The next `Next()` returns the
+entry that shifted into the slot (the former successor) and the next `Prev()`
+returns the preceding entry, so interleaving deletes with forward and backward
+movement neither skips nor repeats an entry. This makes the canonical
+delete-while-iterating loop safe in a single writable transaction:
+
+```go
+for k, _ := c.First(); k != nil; k, _ = c.Next() {
+	if shouldDelete(k) {
+		if err := c.Delete(); err != nil {
+			return err
+		}
+	}
+}
+```
+
+If the bucket is modified through a different cursor or through
+`Bucket.Put`/`Bucket.Delete` while this cursor is retained, reposition the
+cursor with `First`, `Last` or `Seek` before continuing; these methods always
+rebuild the position from the current tree and continue from a deterministic
+key.
 
 During iteration, if the key is non-`nil` but the value is `nil`, that means
 the key refers to a bucket rather than a value.  Use `Bucket.Bucket()` to
@@ -890,11 +908,15 @@ Here are a few things to note when evaluating and using Bolt:
   to grow. However, it's important to note that deleting large chunks of data
   will not allow you to reclaim that space on disk.
 
-* Removing key/values pairs in a bucket during iteration on the bucket using
-  cursor may not work properly. Each time when removing a key/value pair, the
-  cursor may automatically move to the next position if present. When users
-  call `c.Next()` after removing a key, it may skip one key/value pair.
-  Refer to https://github.com/etcd-io/bbolt/pull/611 for more detailed info.
+* Removing the current key/value pair with a cursor's `Delete()` keeps the
+  cursor at the deletion slot, so the following `Next()` or `Prev()` returns
+  the adjacent surviving entry without skipping or repeating one, including
+  when the deletion crosses a leaf page boundary or when a bucket contains
+  multiple entries with the same key. If the bucket is mutated through another
+  cursor or through `Bucket.Put`/`Bucket.Delete` while this cursor is kept,
+  call `First`, `Last` or `Seek` to reposition it before continuing. The
+  historical skipping behavior described in
+  [pull/611](https://github.com/etcd-io/bbolt/pull/611) has been fixed.
 
   For more information on page allocation, [see this comment][page-allocation].
 
